@@ -1,9 +1,16 @@
+
 import threading
 import queue
 import os
 import sys
 import json
 import rawpy
+import shutil
+import urllib.request
+import tempfile
+import zipfile
+import subprocess
+
 
 from pathlib import Path
 from converter import convert_raw
@@ -34,13 +41,114 @@ if tk_path.exists():
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, simpledialog
 
+# --------------------------------------------------
+# Application version
+# --------------------------------------------------
+
+APP_VERSION = "1.0.0"
+GITHUB_OWNER = "TGMats"
+GITHUB_REPO = "Raw-Image-Converter"
+
+# --------------------------------------------------
+# GitHub update checking
+# --------------------------------------------------
+
+
+def get_latest_release():
+    """Retrieve the latest GitHub release and its Windows ZIP asset."""
+
+    url = (
+        f"https://api.github.com/repos/"
+        f"{GITHUB_OWNER}/{GITHUB_REPO}/releases/latest"
+    )
+
+    request = urllib.request.Request(
+        url,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "Raw-Image-Converter"
+        }
+    )
+
+    with urllib.request.urlopen(request, timeout=10) as response:
+        release = json.loads(response.read().decode("utf-8"))
+
+    latest_version = release["tag_name"].lstrip("v")
+
+    current_parts = tuple(
+        int(part) for part in APP_VERSION.lstrip("v").split(".")
+    )
+
+    latest_parts = tuple(
+        int(part) for part in latest_version.split(".")
+    )
+
+    if latest_parts <= current_parts:
+        return None
+
+    # Find the Windows ZIP attached to the release.
+    windows_zip = next(
+        (
+            asset for asset in release.get("assets", [])
+            if "windows" in asset["name"].lower()
+            and asset["name"].lower().endswith(".zip")
+        ),
+        None
+    )
+
+    if windows_zip is None:
+        raise ValueError(
+            "The latest GitHub release does not contain a Windows ZIP file."
+        )
+
+    return {
+        "version": latest_version,
+        "url": release["html_url"],
+        "notes": release.get("body", ""),
+        "asset_name": windows_zip["name"],
+        "download_url": windows_zip["browser_download_url"],
+        "size": windows_zip["size"]
+    }
+
 
 # --------------------------------------------------
 # Application settings
 # --------------------------------------------------
 
-SETTINGS_FILE = Path(__file__).parent / "settings.json"
-HISTORY_FILE = Path(__file__).parent / "history.json"
+# Store application data in the user's Windows AppData folder.
+APP_DATA_DIR = (
+    Path(os.environ.get(
+        "LOCALAPPDATA",
+        Path.home() / "AppData" / "Local"
+    ))
+    / "Raw Image Converter"
+)
+
+APP_DATA_DIR.mkdir(parents=True, exist_ok=True)
+
+SETTINGS_FILE = APP_DATA_DIR / "settings.json"
+HISTORY_FILE = APP_DATA_DIR / "history.json"
+
+# Locate previous application data for migration.
+LEGACY_DATA_DIRS = [Path(__file__).parent]
+
+if getattr(sys, "frozen", False):
+    LEGACY_DATA_DIRS.append(Path(sys.executable).parent)
+
+# Migrate existing files without overwriting newer AppData files.
+for filename in ("settings.json", "history.json"):
+
+    destination = APP_DATA_DIR / filename
+
+    if not destination.exists():
+
+        for legacy_dir in LEGACY_DATA_DIRS:
+
+            old_file = legacy_dir / filename
+
+            if old_file.is_file():
+                shutil.copy2(old_file, destination)
+                break
 
 SUPPORTED_RAW_FORMATS = {
     ".cr3",  # Canon
@@ -108,7 +216,8 @@ def save_history(history):
 def main():
 
     root = TkinterDnD.Tk()
-
+    downloaded_update_path = None
+    prepared_update_path = None
     root.title("RAW Image Converter")
 
     # Allow the window to resize
@@ -253,11 +362,545 @@ def main():
         )
 
     
+    
+    def show_update_result(
+        release,
+        about_window,
+        update_button,
+        download_status_label,
+        download_progress
+    ):
+
+        if not about_window.winfo_exists():
+            return
+
+        update_button.config(
+            state="normal",
+            text="Check for Updates"
+        )
+
+        if release is None:
+
+            messagebox.showinfo(
+                "No Updates Available",
+                f"You are running the latest version ({APP_VERSION}).",
+                parent=about_window
+            )
+
+        else:
+
+            update_available = messagebox.askyesno(
+                "Update Available",
+                f"A newer version is available!\n\n"
+                f"Current version: {APP_VERSION}\n"
+                f"Latest version: {release['version']}\n\n"
+                f"Would you like to download it now?",
+                parent=about_window
+            )
+
+            if update_available:
+
+                download_status_label.config(
+                    text="Preparing download..."
+                )
+
+                download_progress["value"] = 0
+
+                update_button.config(
+                    state="disabled",
+                    text="Downloading..."
+                )
+
+                download_update(
+                    release,
+                    about_window,
+                    update_button,
+                    download_status_label,
+                    download_progress
+                )
+
+
+    def update_download_progress(
+        percent,
+        about_window,
+        download_status_label,
+        download_progress
+    ):
+
+        if not about_window.winfo_exists():
+            return
+
+        download_progress["value"] = percent
+
+        download_status_label.config(
+            text=f"Downloading update... {percent}%"
+        )
+
+
+    
+    def show_download_complete(
+        file_path,
+        about_window,
+        update_button,
+        download_status_label
+    ):
+
+        if not about_window.winfo_exists():
+            return
+
+        download_status_label.config(
+            text="Preparing installation..."
+        )
+
+        update_button.config(
+            state="disabled",
+            text="Preparing..."
+        )
+
+        threading.Thread(
+            target=prepare_update,
+            args=(
+                file_path,
+                about_window,
+                update_button,
+                download_status_label
+            ),
+            daemon=True
+        ).start()
+        
+    
+    def install_prepared_update():
+
+        if not prepared_update_path:
+            messagebox.showerror(
+                "Update Error",
+                "No prepared update was found.",
+                parent=root
+            )
+            return
+
+        # Prevent updates while conversions are running.
+        if conversion_running:
+            messagebox.showwarning(
+                "Conversion in Progress",
+                "Please wait until all conversions have finished before installing an update.",
+                parent=root
+            )
+            return
+
+        # Only allow installation from the packaged application.
+        if not getattr(sys, "frozen", False):
+            messagebox.showwarning(
+                "Development Mode",
+                "Updates can only be installed from the packaged application.",
+                parent=root
+            )
+            return
+
+        # Locate the installed application.
+        application_folder = Path(sys.executable).resolve().parent
+
+        # Locate the updater inside the prepared download.
+        updater_source = (
+            Path(prepared_update_path)
+            / "Raw Image Converter Updater.exe"
+        )
+
+        if not updater_source.is_file():
+            messagebox.showerror(
+                "Updater Missing",
+                "The updater executable could not be found.",
+                parent=root
+            )
+            return
+
+        try:
+
+            # Create a temporary folder outside the application.
+            updater_folder = Path(tempfile.mkdtemp(
+                prefix="raw_image_converter_updater_"
+            ))
+
+            updater_exe = updater_folder / updater_source.name
+
+            # Copy the updater so it won't be locked during installation.
+            shutil.copy2(
+                updater_source,
+                updater_exe
+            )
+
+            # Start the updater and tell it which application to update.
+            subprocess.Popen(
+                [
+                    str(updater_exe),
+                    str(os.getpid()),
+                    str(prepared_update_path),
+                    str(application_folder)
+                ],
+                cwd=str(updater_folder)
+            )
+
+            # Close the current application.
+            root.destroy()
+
+        except Exception as error:
+
+            messagebox.showerror(
+                "Installation Error",
+                f"Could not start the updater:\n\n{error}",
+                parent=root
+            )
+
+            
+    def show_preparation_complete(
+        extract_path,
+        about_window,
+        update_button,
+        download_status_label
+        ):
+
+            nonlocal prepared_update_path
+
+            prepared_update_path = extract_path
+
+            if not about_window.winfo_exists():
+                return
+
+            update_button.config(
+                state="normal",
+                text="Check for Updates"
+            )
+
+            download_status_label.config(
+                text="Update ready to install!"
+            )
+            
+            install_button = ttk.Button(
+                about_window.bottom_button_frame,
+                text="Install Update",
+                command=install_prepared_update
+            )
+
+            install_button.pack(side=tk.LEFT, padx=5)
+
+            messagebox.showinfo(
+                "Update Prepared",
+                "The update has been downloaded, extracted and validated.\n\n"
+                "Your current application has not been changed.",
+                parent=about_window
+            )
+
+
+    def show_preparation_error(
+        error,
+        about_window,
+        update_button,
+        download_status_label
+    ):
+
+        if not about_window.winfo_exists():
+            return
+
+        update_button.config(
+            state="normal",
+            text="Check for Updates"
+        )
+
+        download_status_label.config(
+            text="Could not prepare update."
+        )
+
+        messagebox.showerror(
+            "Update Preparation Failed",
+            f"The downloaded update could not be prepared.\n\n{error}",
+            parent=about_window
+        )
+
+
+    def prepare_update(
+        file_path,
+        about_window,
+        update_button,
+        download_status_label
+    ):
+
+        extract_path = None
+
+        try:
+
+            # Create a separate temporary extraction folder.
+            extract_path = tempfile.mkdtemp(
+                prefix="raw_image_converter_update_"
+            )
+
+            with zipfile.ZipFile(file_path, "r") as archive:
+
+                # Check that the ZIP file is not corrupted.
+                corrupted_file = archive.testzip()
+
+                if corrupted_file is not None:
+                    raise ValueError(
+                        f"The ZIP contains a corrupted file: {corrupted_file}"
+                    )
+
+                # Check archive paths before extracting.
+                for member in archive.namelist():
+
+                    member_path = Path(member)
+
+                    if (
+                        member_path.is_absolute()
+                        or ".." in member_path.parts
+                        or (
+                            member_path.parts
+                            and ":" in member_path.parts[0]
+                        )
+                        ):
+                        raise ValueError(
+                            "The ZIP contains an unsafe file path."
+                        )
+
+                # Extract the archive.
+                archive.extractall(extract_path)
+
+            extracted_folder = Path(extract_path)
+
+            # Check that the expected application files exist.
+            application_exe = (
+                extracted_folder / "Raw Image Converter.exe"
+            )
+
+            internal_folder = extracted_folder / "_internal"
+            
+            updater_exe = (
+                extracted_folder / "Raw Image Converter Updater.exe"
+            )
+            
+            if not updater_exe.is_file():
+                raise FileNotFoundError(
+                    "Raw Image Converter Updater.exe was not found in the ZIP."
+                )
+
+            if not application_exe.is_file():
+                raise FileNotFoundError(
+                    "Raw Image Converter.exe was not found in the ZIP."
+                )
+
+            if not internal_folder.is_dir():
+                raise FileNotFoundError(
+                    "The required _internal folder was not found in the ZIP."
+                )
+
+            # Tell the main application that preparation succeeded.
+            root.after(
+                0,
+                lambda path=extract_path:
+                show_preparation_complete(
+                    path,
+                    about_window,
+                    update_button,
+                    download_status_label
+                )
+            )
+
+        except Exception as error:
+
+            # Remove incomplete extraction files.
+            if extract_path and os.path.exists(extract_path):
+                shutil.rmtree(extract_path, ignore_errors=True)
+
+            root.after(
+                0,
+                lambda error=error:
+                show_preparation_error(
+                    error,
+                    about_window,
+                    update_button,
+                    download_status_label
+                )
+            )
+
+
+    def download_update(
+        release,
+        about_window,
+        update_button,
+        download_status_label,
+        download_progress
+    ):
+
+        def worker():
+
+            temp_path = None
+
+            try:
+
+                request = urllib.request.Request(
+                    release["download_url"],
+                    headers={
+                        "User-Agent": "Raw-Image-Converter"
+                    }
+                )
+
+                with urllib.request.urlopen(
+                    request,
+                    timeout=30
+                ) as response:
+
+                    expected_size = int(
+                        release.get("size")
+                        or response.headers.get("Content-Length")
+                        or 0
+                    )
+
+                    file_descriptor, temp_path = tempfile.mkstemp(
+                        prefix="raw_image_converter_update_",
+                        suffix=".zip"
+                    )
+
+                    os.close(file_descriptor)
+
+                    downloaded_size = 0
+
+                    with open(temp_path, "wb") as update_file:
+
+                        while True:
+
+                            chunk = response.read(64 * 1024)
+
+                            if not chunk:
+                                break
+
+                            update_file.write(chunk)
+
+                            downloaded_size += len(chunk)
+
+                            if expected_size > 0:
+
+                                percent = min(
+                                    int(
+                                        downloaded_size
+                                        / expected_size * 100
+                                    ),
+                                    100
+                                )
+
+                                root.after(
+                                    0,
+                                    lambda percent=percent:
+                                    update_download_progress(
+                                        percent,
+                                        about_window,
+                                        download_status_label,
+                                        download_progress
+                                    )
+                                )
+
+                if (
+                    expected_size > 0
+                    and downloaded_size != expected_size
+                ):
+                    raise ValueError(
+                        "The downloaded file size does not match "
+                        "the expected release size."
+                    )
+
+                root.after(
+                    0,
+                    lambda file_path=temp_path:
+                    show_download_complete(
+                        file_path,
+                        about_window,
+                        update_button,
+                        download_status_label
+                    )
+                )
+
+            except Exception as error:
+
+                if temp_path and os.path.exists(temp_path):
+                    os.remove(temp_path)
+
+                root.after(
+                    0,
+                    lambda error=error: show_update_error(
+                        error,
+                        about_window,
+                        update_button,
+                        download_status_label,
+                        download_progress
+                    )
+                )
+
+        threading.Thread(
+            target=worker,
+            daemon=True
+        ).start()
+
+    def show_update_error(error, about_window, update_button, download_status_label, download_progress):
+
+        if not about_window.winfo_exists():
+            return
+
+        update_button.config(
+            state="normal",
+            text="Check for Updates"
+        )
+
+        messagebox.showerror(
+            "Update Check Failed",
+            f"Could not check for updates.\n\n{error}",
+            parent=about_window
+        )
+
+
+    def check_for_updates(about_window, update_button, download_status_label, download_progress):
+
+        update_button.config(
+            state="disabled",
+            text="Checking..."
+        )
+
+        def worker():
+
+            try:
+                release = get_latest_release()
+
+                root.after(
+                    0,
+                    lambda: show_update_result(
+                        release,
+                        about_window,
+                        update_button,
+                        download_status_label,
+                        download_progress
+                    )
+                )
+
+            except Exception as error:
+
+                root.after(
+                    0,
+                    lambda error=error: show_update_error(
+                        error,
+                        about_window,
+                        update_button,
+                        download_status_label,
+                        download_progress  
+                    )
+                )
+
+        threading.Thread(
+            target=worker,
+            daemon=True
+        ).start()
+
+
     def show_about():
 
         about_window = tk.Toplevel(root)
         about_window.title("About RAW Image Converter")
-        about_window.geometry("380x300")
+        about_window.geometry("380x400")
         about_window.resizable(False, False)
         about_window.transient(root)
 
@@ -270,7 +913,7 @@ def main():
 
         version_label = ttk.Label(
             about_window,
-            text="Version 1.0.0",
+            text=f"Version {APP_VERSION}",
             font=("Segoe UI", 9)
         )
         version_label.pack(pady=5)
@@ -291,7 +934,7 @@ def main():
         
         github_label = ttk.Label(
             about_window,
-            text="GitHub: TGMats/Raw-Image-Converter",
+            text=f"GitHub: {GITHUB_OWNER}/{GITHUB_REPO}",
             foreground="blue",
             cursor="hand2"
         )
@@ -300,16 +943,51 @@ def main():
         github_label.bind(
             "<Button-1>",
             lambda event: __import__("webbrowser").open(
-                "https://github.com/TGMats/Raw-Image-Converter"
+                f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}"
             )
         )
+        
+        update_button = ttk.Button(
+            about_window,
+            text="Check for Updates",
+            command=lambda: check_for_updates(
+                about_window,
+                update_button,
+                download_status_label,
+                download_progress
+            )
+        )
+        update_button.pack(pady=(15, 0))
+        
+        # Update download progress
+        download_status_label = ttk.Label(
+            about_window,
+            text="",
+            font=("Segoe UI", 8)
+        )
+        download_status_label.pack(pady=(10, 2))
+
+        download_progress = ttk.Progressbar(
+            about_window,
+            orient="horizontal",
+            mode="determinate",
+            length=250,
+            maximum=100
+        )
+        download_progress.pack(pady=2)
+        
+        # Bottom button area
+        bottom_button_frame = ttk.Frame(about_window)
+        bottom_button_frame.pack(side=tk.BOTTOM, pady=15)
+        about_window.bottom_button_frame = bottom_button_frame
+        
 
         close_button = ttk.Button(
-            about_window,
+            bottom_button_frame,
             text="Close",
             command=about_window.destroy
         )
-        close_button.pack(pady=20)
+        close_button.pack(side=tk.LEFT, padx=5)
 
     # --------------------------------------------------
     # Converter tab functions
