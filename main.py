@@ -281,14 +281,22 @@ def main():
     )
     subtitle.pack(pady=(0, 20))
     
-    footer = ttk.Label(
-        root,
-        text="Supports multiple camera RAW formats.\nMade by Tomás Matias © 2026",
-        font=("Segoe UI", 8),
-        foreground="gray",
-        justify=tk.CENTER
+    # Bottom application bar
+    bottom_bar = ttk.Frame(root)
+    bottom_bar.pack(
+        side=tk.BOTTOM,
+        fill=tk.X,
+        padx=20,
+        pady=(0, 8)
     )
-    footer.pack(side=tk.BOTTOM, pady=(0, 8))
+
+    footer = ttk.Label(
+        bottom_bar,
+        text="Supports multiple camera RAW formats. | Made by Tomás Matias © 2026",
+        font=("Segoe UI", 8),
+        foreground="gray"
+    )
+    footer.pack(side=tk.LEFT)
 
     # Create tabs
     notebook = ttk.Notebook(root)
@@ -997,6 +1005,33 @@ def main():
     preview_original_image = None
     zoom_enabled = tk.BooleanVar(value=True)
 
+    def render_preview_image(image_to_render=None):
+        """Resize the preview image to fit the available space."""
+
+        if image_to_render is None:
+            image_to_render = preview_original_image
+
+        if image_to_render is None:
+            return
+
+        preview_width = preview_label.winfo_width()
+        preview_height = preview_label.winfo_height()
+
+        if preview_width <= 1 or preview_height <= 1:
+            return
+
+        image = image_to_render.copy()
+
+        image.thumbnail(
+            (preview_width - 10, preview_height - 10),
+            Image.Resampling.LANCZOS
+        )
+
+        photo = ImageTk.PhotoImage(image)
+
+        preview_label.config(image=photo, text="")
+        preview_label.image = photo
+
     def show_image_preview(event=None):
         """Display a thumbnail of the selected RAW image."""
 
@@ -1031,19 +1066,7 @@ def main():
 
             preview_original_image = Image.fromarray(rgb_image)
 
-            image = preview_original_image.copy()
-            image.thumbnail(
-                (270, 270),
-                Image.Resampling.LANCZOS
-            )
-
-            photo = ImageTk.PhotoImage(image)
-
-            preview_label.config(
-                image=photo,
-                text=""
-            )
-            preview_label.image = photo
+            render_preview_image()
 
         except Exception as error:
             preview_original_image = None
@@ -1093,15 +1116,7 @@ def main():
             top + crop_height
         ))
 
-        cropped_image.thumbnail(
-            (270, 270),
-            Image.Resampling.LANCZOS
-        )
-
-        photo = ImageTk.PhotoImage(cropped_image)
-
-        preview_label.config(image=photo, text="")
-        preview_label.image = photo
+        render_preview_image(cropped_image)
 
     
     def refresh_file_list():
@@ -1760,9 +1775,12 @@ def main():
             return
 
         try:
-            os.startfile(str(folder_path))
+            if sys.platform == 'win32':
+                os.startfile(str(folder_path))
+            elif sys.platform == "darwin":
+                subprocess.run(["open", str(folder_path)], check=True)
 
-        except OSError as error:
+        except (OSError, subprocess.CalledProcessError) as error:
             messagebox.showerror(
                 "Could not open folder",
                 f"An error occurred:\n{error}"
@@ -1811,6 +1829,15 @@ def main():
         command=clear_files
     )
     remove_selected_button.pack(side=tk.RIGHT, padx=5)
+
+    # Bottom controls - reserve space for conversion actions
+    bottom_controls = ttk.Frame(converter_tab)
+    bottom_controls.pack(
+        side=tk.BOTTOM,
+        fill = tk.X,
+        padx=5,
+        pady=(0,5)
+    )
 
     
     # Selected photos section
@@ -1869,12 +1896,11 @@ def main():
         text="Image Preview",
         padding=10
     )
-    preview_frame.configure(width=300, height=360)
-    preview_frame.pack_propagate(False)
+    preview_frame.configure(width=260)
     
     preview_frame.pack(
         side=tk.RIGHT,
-        fill=tk.Y,
+        fill=tk.BOTH,
         padx=(10, 0)
     )
     
@@ -1896,11 +1922,14 @@ def main():
         anchor=tk.CENTER,
         justify=tk.CENTER
     )
-    preview_label.configure(width=35)
-    
     preview_label.pack(
         fill=tk.BOTH,
         expand=True
+    )
+
+    preview_label.bind(
+        "<Configure>",
+        lambda event:render_preview_image()
     )
     
     preview_label.bind(
@@ -1915,13 +1944,13 @@ def main():
 
 
     file_count_label = ttk.Label(
-        converter_tab,
+        bottom_controls,
         text="0 photos selected"
     )
     file_count_label.pack(pady=5)
     
     conversion_summary_label = ttk.Label(
-        converter_tab,
+        bottom_controls,
         text="Completed: 0  |  Failed: 0  |  Remaining: 0",
         font=("Segoe UI", 10)
     )
@@ -1930,7 +1959,7 @@ def main():
     # Conversion progress
 
     progress_bar = ttk.Progressbar(
-        converter_tab,
+        bottom_controls,
         orient=tk.HORIZONTAL,
         mode="determinate",
         length=400
@@ -1938,20 +1967,20 @@ def main():
     progress_bar.pack(fill=tk.X, padx=5, pady=(15, 5))
 
     status_label = ttk.Label(
-        converter_tab,
+        bottom_controls,
         text="Ready to convert."
     )
     status_label.pack(pady=5)
     
     estimated_time_label = ttk.Label(
-        converter_tab,
+        bottom_controls,
         text="Estimated time remaining: --"
     )
     estimated_time_label.pack(pady=5)
 
     # Filename prefix
 
-    prefix_frame = ttk.Frame(converter_tab)
+    prefix_frame = ttk.Frame(bottom_controls)
     prefix_frame.pack(fill=tk.X, padx=5, pady=(10, 0))
 
     prefix_label = ttk.Label(
@@ -1970,7 +1999,7 @@ def main():
 
     # Conversion buttons
 
-    conversion_button_frame = ttk.Frame(converter_tab)
+    conversion_button_frame = ttk.Frame(bottom_controls)
     conversion_button_frame.pack(fill=tk.X, padx=5, pady=15)
     
     open_folder_button = ttk.Button(
@@ -2044,8 +2073,15 @@ def main():
         command=history_tree.yview
     )
 
+    history_horizontal_scrollbar = ttk.Scrollbar(
+        history_frame,
+        orient=tk.HORIZONTAL,
+        command=history_tree.xview
+    )
+
     history_tree.configure(
-        yscrollcommand=history_scrollbar.set
+        yscrollcommand=history_scrollbar.set,
+        xscrollcommand=history_horizontal_scrollbar.set
     )
 
     history_tree.pack(
@@ -2057,6 +2093,11 @@ def main():
     history_scrollbar.pack(
         side=tk.RIGHT,
         fill=tk.Y
+    )
+
+    history_horizontal_scrollbar.pack(
+        side=tk.BOTTOM,
+        fill=tk.X
     )
     
     
@@ -2250,7 +2291,7 @@ def main():
         text="Conversion Settings",
         font=("Segoe UI", 14, "bold")
     )
-    settings_title.pack(anchor=tk.W, pady=(10, 20))
+    settings_title.pack(anchor=tk.W, pady=(5, 10))
 
     # Output destination
 
@@ -2287,7 +2328,7 @@ def main():
         settings_tab,
         text="Output format:"
     )
-    format_label.pack(anchor=tk.W, pady=(20, 5))
+    format_label.pack(anchor=tk.W, pady=(10, 5))
 
     format_dropdown = ttk.Combobox(
         settings_tab,
@@ -2304,7 +2345,7 @@ def main():
         settings_tab,
         text="JPEG quality (50-100):"
     )
-    quality_label.pack(anchor=tk.W, pady=(20, 5))
+    quality_label.pack(anchor=tk.W, pady=(10, 5))
 
     quality_frame = ttk.Frame(settings_tab)
     quality_frame.pack(anchor=tk.W)
@@ -2333,7 +2374,7 @@ def main():
         settings_tab,
         text="PNG compression:"
     )
-    png_compression_label.pack(anchor=tk.W, pady=(20, 5))
+    png_compression_label.pack(anchor=tk.W, pady=(10, 5))
 
     png_compression_dropdown = ttk.Combobox(
         settings_tab,
@@ -2349,22 +2390,31 @@ def main():
         text="Lower = faster conversion | Higher = smaller files"
     )
     png_compression_description.pack(anchor=tk.W, pady=(5, 0))
+
+    # Bottom controls - keep settings actions visible
+
+    settings_bottom_frame = ttk.Frame(settings_tab)
+    settings_bottom_frame.pack(
+        side=tk.BOTTOM,
+        fill=tk.X,
+        pady=(10,5)
+    )
     
     # Save settings
 
     save_button = ttk.Button(
-        settings_tab,
+        settings_bottom_frame,
         text="Save Settings",
         command=save_output_settings
     )
-    save_button.pack(anchor=tk.W, pady=25)
+    save_button.pack(side=tk.LEFT, padx=(0,10), pady=5)
 
     admin_access_button = ttk.Button(
-        settings_tab,
+        settings_bottom_frame,
         text="Unlock Admin Settings",
         command=unlock_admin
     )
-    admin_access_button.pack(anchor=tk.W, pady=5)
+    admin_access_button.pack(side=tk.LEFT, pady=5)
     
     # --------------------------------------------------
     # Admin tab interface
@@ -2404,13 +2454,6 @@ def main():
         command=save_admin_settings
     )
     admin_save_button.pack(anchor=tk.W, pady=20)
-    
-    about_button = ttk.Button(
-        root,
-        text="About",
-        command=show_about
-    )
-    about_button.pack(anchor=tk.SE, padx=20, pady=(0, 8))
 
     # --------------------------------------------------
     # Start application
