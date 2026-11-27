@@ -66,6 +66,6 @@ coll = COLLECT(
 app = BUNDLE(
     coll,
     name='Raw Image Converter.app',
-    icon=None,
+    icon='RAWConverter.icns',
     bundle_identifier='com.tgmats.rawimageconverter',
 )
